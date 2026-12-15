@@ -618,7 +618,8 @@ export function apply(ctx, rawConfig) {
 
   ctx.inject(['webServer', 'connection'], (scope) => {
     const guard = (req, res) => {
-      const rejection = scope.connection.requestRejection(req)
+      // DSH >= 0.2.2 admits `auth: 'required'` routes itself and dropped requestRejection.
+      const rejection = scope.connection.requestRejection?.(req)
       if (rejection === undefined) return true
       res.statusCode = rejection
       res.end()

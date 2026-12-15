@@ -306,7 +306,8 @@ async function readBody(req, limit = 64 * 1024) {
 /** Shared guard + method dispatch for the trusted routes. */
 function guarded(scope, methods, handle) {
   return async (req, res) => {
-    const rejection = Reflect.get(scope, 'connection').requestRejection(req)
+    // DSH >= 0.2.2 admits `auth: 'required'` routes itself and dropped requestRejection.
+    const rejection = Reflect.get(scope, 'connection').requestRejection?.(req)
     if (rejection !== undefined) {
       res.statusCode = rejection
       res.end()

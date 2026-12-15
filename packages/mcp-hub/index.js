@@ -183,7 +183,8 @@ async function readBody(req, limit = 64 * 1024) {
 
 function guarded(ctx, methods, handle) {
   return async (req, res) => {
-    const rejection = Reflect.get(ctx, 'connection').requestRejection(req)
+    // DSH >= 0.2.2 admits `auth: 'required'` routes itself and dropped requestRejection.
+    const rejection = Reflect.get(ctx, 'connection').requestRejection?.(req)
     if (rejection !== undefined) {
       res.statusCode = rejection
       res.end()
