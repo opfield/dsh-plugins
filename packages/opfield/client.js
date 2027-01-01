@@ -15,6 +15,10 @@ window.__ModuleLoader__.load({
     const NS = 'opfield-usage'
     /** Browser-relative form of the Host route (same convention as open-in-app). */
     const ROUTE = 'opfield-usage/self'
+    const PROVIDERS_ROUTE = 'opfield-usage/providers'
+    const PROVIDER_TITLES = { openai: 'OpenAI', anthropic: 'Anthropic', xai: 'xAI', zai: 'Z.ai' }
+    /** Width of the panel's own-budget column; the panel is anchored by it. */
+    const PANEL_WIDTH = 280
     const POLL_MS = 60000
     const MIN_REFRESH_GAP_MS = 5000
     const DEFAULT_TTL_MS = 60 * 60000
@@ -38,7 +42,7 @@ window.__ModuleLoader__.load({
       '.opfu-track{fill:none;stroke:var(--dsw-alias-border-l3);stroke-width:2px}',
       '.opfu-fill{fill:none;stroke:currentColor;stroke-width:2px;stroke-linecap:round}',
       '.opfu-panel{z-index:1100;box-sizing:border-box;border-radius:var(--dsw-radius-lg);background:var(--dsw-specific-menu);',
-      'width:min(280px,100vw - 24px);backdrop-filter:var(--dsw-menu-backdrop-filter);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);',
+      `width:min(${PANEL_WIDTH}px,100vw - 24px);max-height:calc(100vh - 24px);overflow:auto;backdrop-filter:var(--dsw-menu-backdrop-filter);--dsw-elevation-stroke-color:var(--dsw-alias-border-l1);`,
       'box-shadow:var(--dsw-elevation-prominent);color:var(--dsw-alias-label-secondary);cursor:default;border:0;padding:12px;',
       'font-size:12px;line-height:20px;position:fixed}',
       '.opfu-header{align-items:center;gap:6px;display:flex}',
@@ -55,6 +59,19 @@ window.__ModuleLoader__.load({
       '.opfu-bar>div[data-level=error]{background:var(--dsw-alias-state-error-primary)}',
       '.opfu-sub{color:var(--dsw-alias-label-tertiary)}',
       '.opfu-foot{margin-top:10px;color:var(--dsw-alias-label-caption)}',
+      // Provider limits: a second column on the right, under the budget on narrow screens.
+      '.opfu-panel[data-wide]{width:min(640px,100vw - 24px);display:flex;flex-wrap:wrap;gap:12px 25px}',
+      `.opfu-own{flex:none;width:min(${PANEL_WIDTH - 24}px,100%)}`,
+      '.opfu-providers{flex:1 1 300px;min-width:0;position:relative}',
+      '.opfu-providers:before{content:"";position:absolute;inset:0 auto 0 -13px;width:1px;background:var(--dsw-alias-border-l2)}',
+      '@media (max-width:640px){.opfu-providers:before{display:none}.opfu-own{width:100%}}',
+      // One grid for all providers, so their bars line up.
+      '.opfu-providers .opfu-rows{display:grid;grid-template-columns:max-content minmax(40px,1fr) max-content max-content;column-gap:10px}',
+      '.opfu-provider{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:center}',
+      '.opfu-full{grid-column:1/-1;min-width:0;overflow-wrap:anywhere}',
+      '.opfu-provider .opfu-bar{margin:0}',
+      '.opfu-num{text-align:right;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-primary)}',
+      '.opfu-note{color:var(--dsw-alias-label-tertiary)}',
       // Hover bubble copied from the host Tooltip primitive (side=top).
       '.opfu-tip{display:inline-flex}',
       '.opfu-bubble{position:fixed;z-index:1100;width:max-content;max-width:min(50vw,360px);padding:3px 7px;',
@@ -377,6 +394,13 @@ window.__ModuleLoader__.load({
       'usage.notStarted': 'not started — begins with the next request',
       'usage.none': 'No budget windows are enabled for this account.',
       'usage.measured': 'Measured {time}',
+      'providers.title': 'Provider limits left',
+      'providers.resets': 'resets',
+      'providers.local': 'Signed in to DSH, not through Opfield',
+      'providers.none': 'No provider reports its limits.',
+      'providers.stale': 'outdated, last read {time}',
+      'providers.paused': 'paused: at its {percent} reserve',
+      'providers.failed': 'Could not read: {reason}',
       'error.prefix': 'Opfield',
       'error.timeout': 'timeout',
       'error.network': 'offline',
@@ -408,6 +432,13 @@ window.__ModuleLoader__.load({
       'usage.notStarted': '未开始，下一次请求开始计时',
       'usage.none': '此账号未启用任何额度窗口。',
       'usage.measured': '测量于 {time}',
+      'providers.title': '提供商剩余额度',
+      'providers.resets': '重置时间',
+      'providers.local': '直接登录 DSH（不经过 Opfield）',
+      'providers.none': '没有提供商报告额度。',
+      'providers.stale': '数据已过期，上次读取 {time}',
+      'providers.paused': '已暂停：达到 {percent} 保留额度',
+      'providers.failed': '读取失败：{reason}',
       'error.prefix': 'Opfield',
       'error.timeout': '超时',
       'error.network': '离线',
@@ -611,7 +642,7 @@ window.__ModuleLoader__.load({
     }
 
     /** Fixed-position anchoring above the trigger, re-measured on resize/scroll. */
-    function useAnchored(open, anchorRef, panelRef) {
+    function useAnchored(open, anchorRef, panelRef, content) {
       const [pos, setPos] = React.useState(null)
       React.useLayoutEffect(() => {
         if (!open) {
@@ -624,9 +655,9 @@ window.__ModuleLoader__.load({
           if (!a || !p) return
           const r = a.getBoundingClientRect()
           const margin = 12
-          const left = Math.min(Math.max(margin, r.left + r.width / 2 - p.offsetWidth / 2), window.innerWidth - p.offsetWidth - margin)
+          const left = Math.min(Math.max(margin, r.left + r.width / 2 - Math.min(p.offsetWidth, PANEL_WIDTH) / 2), window.innerWidth - p.offsetWidth - margin)
           let top = r.top - 8 - p.offsetHeight
-          if (top < margin) top = r.bottom + 8
+          if (top < margin) top = r.bottom + 8 + p.offsetHeight <= window.innerHeight - margin ? r.bottom + 8 : margin
           setPos({ left, top })
         }
         place()
@@ -636,7 +667,7 @@ window.__ModuleLoader__.load({
           window.removeEventListener('resize', place)
           window.removeEventListener('scroll', place, true)
         }
-      }, [open])
+      }, [open, content])
       return pos
     }
 
@@ -660,11 +691,52 @@ window.__ModuleLoader__.load({
     }
 
     // ── usage pill ───────────────────────────────────────────────────────
-    function UsagePanel({ value, left, t, panelRef, pos }) {
-      const display = displayOf(value)
+    /** Right column: what is left of each provider subscription behind Opfield. */
+    function ProviderLimits({ value, display, t }) {
+      const local = value.local ?? []
+      const windowLabel = (id) => (en[`window.${id}`] ? t(`window.${id}`) : id)
+      const rows = (list) =>
+        list.map((p) =>
+          h(
+            'div',
+            { key: p.id, className: 'opfu-provider' },
+            h('div', { className: 'opfu-full' }, `${PROVIDER_TITLES[p.provider] ?? p.provider} · ${p.name}`),
+            p.windows.map((w) => {
+              const paused = p.minLeft !== null && w.left <= p.minLeft
+              return h(
+                React.Fragment,
+                { key: `${w.id}:${w.bucket}` },
+                h('span', { className: 'opfu-note' }, w.bucket === null ? windowLabel(w.id) : `${w.bucket}, ${windowLabel(w.id)}`),
+                h('div', { className: 'opfu-bar' }, h('div', { 'data-level': paused ? 'error' : levelOfLeft(w.left, display), style: { width: `${w.left}%` } })),
+                h('span', { className: 'opfu-num' }, formatPercent(w.left)),
+                h('span', { className: 'opfu-note' }, w.resetAt ? formatTime(w.resetAt) : ''),
+                paused && h('div', { className: 'opfu-note opfu-full' }, t('providers.paused', { percent: formatPercent(p.minLeft) })),
+              )
+            }),
+            p.windows.length === 0 &&
+              h('div', { className: 'opfu-note opfu-full' }, p.error ? t('providers.failed', { reason: p.error }) : t('providers.stale', { time: p.staleAt ? formatTime(p.staleAt) : '?' })),
+          ),
+        )
+      /** Opfield's own part; a login without the permission sees just the local accounts. */
+      const remote = () => {
+        if (value.code === 'denied') return null
+        if (value.ok !== true) return h('div', { className: 'opfu-note opfu-full' }, t('providers.failed', { reason: value.message || value.code }))
+        if (value.providers.length === 0) return h('div', { className: 'opfu-note opfu-full' }, t('providers.none'))
+        return rows(value.providers)
+      }
       return h(
+        'section',
+        { className: 'opfu-providers', 'aria-label': t('providers.title') },
+        h('div', { className: 'opfu-header' }, h('span', { className: 'opfu-headline' }, t('providers.title')), (value.ok === true || local.length > 0) && h('span', { className: 'opfu-note opfu-right' }, t('providers.resets'))),
+        h('div', { className: 'opfu-rows' }, remote(), local.length > 0 && h('div', { className: 'opfu-headline opfu-full' }, t('providers.local')), rows(local)),
+      )
+    }
+
+    function UsagePanel({ value, providers, left, t, panelRef, pos }) {
+      const display = displayOf(value)
+      const own = h(
         'div',
-        { ref: panelRef, className: 'opfu-panel', role: 'dialog', 'aria-label': t('usage.title'), style: pos ?? { visibility: 'hidden', left: 0, top: 0 } },
+        { className: 'opfu-own' },
         h('div', { className: 'opfu-header' }, h('span', { className: 'opfu-headline' }, t('usage.title')), h('span', { className: 'opfu-strong opfu-right' }, formatPercent(left))),
         h(
           'dl',
@@ -682,16 +754,43 @@ window.__ModuleLoader__.load({
         ),
         h('div', { className: 'opfu-foot' }, t('usage.measured', { time: formatTime(value.measuredAt) })),
       )
+      // A login that may not see providers, with no account of its own in DSH, gets the plain budget panel.
+      const wide = providers !== null && (providers.code !== 'denied' || providers.local?.length > 0)
+      return h(
+        'div',
+        { ref: panelRef, className: 'opfu-panel', 'data-wide': wide ? '' : undefined, role: 'dialog', 'aria-label': t('usage.title'), style: pos ?? { visibility: 'hidden', left: 0, top: 0 } },
+        own,
+        wide && h(ProviderLimits, { value: providers, display, t }),
+      )
     }
 
     function makeUsagePill(store) {
+      // Kept between openings so the column is there at once the next time.
+      let lastProviders = null
       return React.memo(function OpfieldUsage({ useProjection, t }) {
         const snap = React.useSyncExternalStore(store.subscribe, store.getSnapshot)
         const selection = useProjection('modelSelection')
         const tokenUsage = useProjection('tokenUsage')
         const [open, setOpen] = React.useState(false)
+        const [providers, setProviders] = React.useState(lastProviders)
         const rootRef = React.useRef(null)
         const panelRef = React.useRef(null)
+
+        // Read only when someone looks; the Host caches the answer.
+        React.useEffect(() => {
+          if (!open) return undefined
+          let live = true
+          fetch(PROVIDERS_ROUTE, { headers: { accept: 'application/json' }, cache: 'no-store' })
+            .then((r) => (r.ok ? r.json() : { ok: false, code: 'unavailable', message: `HTTP ${r.status}` }))
+            .catch((error) => ({ ok: false, code: 'unavailable', message: String(error) }))
+            .then((next) => {
+              lastProviders = next
+              if (live) setProviders(next)
+            })
+          return () => {
+            live = false
+          }
+        }, [open])
 
         // A finished request changes the session's token usage: re-read the budget then.
         React.useEffect(() => {
@@ -707,7 +806,7 @@ window.__ModuleLoader__.load({
         const failed = !hidden && value.ok !== true
         const empty = !hidden && !failed && (value.enabled === false || !Array.isArray(value.windows) || value.windows.length === 0)
         const canOpen = !hidden && !failed && !empty
-        const pos = useAnchored(open && canOpen, rootRef, panelRef)
+        const pos = useAnchored(open && canOpen, rootRef, panelRef, providers)
         useDismiss(open && canOpen, setOpen, rootRef, panelRef)
         if (hidden || empty) return null
 
@@ -743,7 +842,7 @@ window.__ModuleLoader__.load({
             h('span', null, reading),
             ),
           ),
-          open ? ReactDOM.createPortal(h(UsagePanel, { value, left, t, panelRef, pos }), document.body) : null,
+          open ? ReactDOM.createPortal(h(UsagePanel, { value, providers, left, t, panelRef, pos }), document.body) : null,
         )
       })
     }

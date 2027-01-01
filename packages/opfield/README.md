@@ -7,7 +7,7 @@
 - **Instances.** Any number of Opfield installations. Each one reaches the model as an MCP server through [MCP Hub](https://github.com/opfield/dsh-plugins/tree/main/packages/mcp-hub), always as a compact catalog (lazy): Opfield has hundreds of tools.
 - **Models from one instance**, picked from a list. The plugin issues an inference token, points the `opfield` model route at the instance, and syncs the model list with names, limits, image support and reasoning levels.
 - **Components**: separate rows in Plugins → Components, each with its own switch:
-  - **Opfield budget**: the remaining budget under the composer;
+  - **Opfield budget**: the remaining budget under the composer; for Opfield admins its panel also shows what is left of the provider subscriptions;
   - **Prompt cache timer**: time left in the prompt cache (5m or 1h);
   - **Compact offer**: suggests `/compact` once the cache has gone cold.
 
@@ -27,6 +27,8 @@ DSH does not update plugins yet: to upgrade, remove the plugin and add the new v
 
 - **Sign-in** is OAuth in MCP Hub. Tokens live in `<profile>/mcp-hub/oauth/` with mode 0600 and refresh on their own.
 - **The budget** is read with the `manage_inference_usage` tool over the same MCP session. No REST token is needed.
+- **Provider limits** come from `manage_inference_provider` when the budget panel opens, cached for 5 minutes. They need the `inference:providers:view` permission; without it the panel shows only your budget. Connections without 5h / 7d / 30d windows, such as pay-as-you-go APIs, are not listed.
+- **A ChatGPT account signed in to DSH itself** through the separate `dsh-openai-codex-auth` plugin is listed in the same column, whatever your Opfield permissions. Only its limits are read; the sign-in stays in that plugin.
 - **The inference token.** When the route has no key, the plugin issues one with `manage_inference_token`, named "DeepSeek Harness · <host>", and stores it in the DSH credential store as `OPFIELD_<NAME>_INFERENCE_KEY`. Without the `feat:ai:use` permission the instance is marked "no inference access". When Opfield refuses to issue a token, the page offers a field to paste one issued by hand.
 - **Switching the instance** rewrites the address and key of the `opfield` route and syncs the models again. When the default model is missing on the new instance, it moves to the first available one and the page says so. Open chats keep their model until you change it.
 - **Removing an instance** revokes the token the plugin issued and deletes the key from the store. Tokens issued by hand are left alone.

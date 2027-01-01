@@ -84,6 +84,34 @@ test('usage pill shows the smallest remaining share', async () => {
   assert.equal(other, null)
 })
 
+test('budget panel: provider column on the right, absent without the permission', async () => {
+  const regs2 = []
+  plugin.apply({ effect: (f) => f(), locale: { register: () => () => {} }, slots: { inject: (_n, f) => f(), register: (o, C) => regs2.push([o, C]) }, inject: () => {} })
+  await tick()
+  const render = (providers) => {
+    const useState = React.useState
+    const states = [true, providers]
+    React.useState = (v) => (states.length > 0 ? [states.shift(), () => {}] : useState(v))
+    const pill = regs2[0][1]({ useProjection: () => undefined, t })
+    React.useState = useState
+    return JSON.stringify(deep(pill.children[1]))
+  }
+  const out = render({
+    ok: true,
+    providers: [
+      { id: 'b', provider: 'openai', name: 'second', minLeft: 3, windows: [{ id: '7d', bucket: null, left: 3, resetAt: null }, { id: '7d', bucket: 'Fable', left: 92, resetAt: null }], staleAt: null },
+      { id: 'c', provider: 'zai', name: 'old', minLeft: 1, windows: [], staleAt: '2026-12-02T16:38:42.757Z' },
+    ],
+  })
+  assert.match(out, /usage\.title.*OpenAI · second.*"data-level":"error".*providers\.paused.*Fable, window\.7d.*"92%".*Z\.ai · old.*providers\.stale/)
+  assert.doesNotMatch(render({ ok: false, code: 'denied' }), /providers\./)
+  const local = [{ id: 'dsh', provider: 'openai', name: 'ChatGPT', minLeft: null, windows: [{ id: '14d', bucket: null, left: 0, resetAt: null }], staleAt: null, error: null }]
+  const own = render({ ok: false, code: 'denied', local })
+  assert.match(own, /providers\.local.*OpenAI · ChatGPT.*"14d".*"data-level":"error"/)
+  assert.doesNotMatch(own, /providers\.(failed|paused)/)
+  assert.match(render({ ok: false, code: 'timeout', message: 'no answer' }), /providers\.failed.*no answer/)
+})
+
 const text = (node) => JSON.stringify(node)
 const pillReading = (node) => node.children[0].children[0].children[1].children[0]
 

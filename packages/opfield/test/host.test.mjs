@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { cacheWarmProjection as P, createOpfield, ENTRY_ID, normalizeUsage, resolveConfig } from '../index.js'
+import { cacheWarmProjection as P, createOpfield, ENTRY_ID, normalizeProviders, normalizeUsage, readLocalAccounts, resolveConfig } from '../index.js'
 import { hubServerOf, issuedToken, routeOps } from '../instances.js'
 
 const usageDoc = {
@@ -120,6 +120,64 @@ test('budget comes from the inference instance over MCP, cached', async () => {
   assert.equal((await out.readUsage()).code, 'signin')
   const nohub = createOpfield(() => resolveConfig({ instances: [{ name: 'ops', url: 'https://ops.test' }], inference: 'ops' }), { hub: () => undefined, settings: () => undefined, credentials: () => undefined })
   assert.equal((await nohub.readUsage()).code, 'no-hub')
+})
+
+const quota = (dimension, remainingFraction, more = {}) => ({ dimension, remainingFraction, modelBucket: null, resetAt: '2027-01-08T05:58:43.000Z', fetchedAt: '2027-01-01T19:42:20.133Z', stale: false, metadata: {}, ...more })
+const connections = [
+  { id: 'a', providerId: 'openrouter', name: 'openrouter', enabled: true, quota: [quota('subscription', '0.54')] },
+  { id: 'b', providerId: 'anthropic', name: 'main', accountLabel: 'y***n@mail.test', enabled: true, minimumRemainingPercent: 3, discoveredModels: [{ id: 'm' }], quota: [quota('7d', '1.0', { modelBucket: 'fable', metadata: { label: 'Fable' } }), quota('30d', '0.5'), quota('7d', '0.760000000'), quota('5h', null)] },
+  { id: 'c', providerId: 'zai', name: 'old', enabled: true, minimumRemainingPercent: 1, quota: [quota('7d', '1.0', { stale: true })] },
+  { id: 'd', providerId: 'xai', name: 'off', enabled: false, quota: [quota('7d', '1.0')] },
+]
+
+test('provider quotas: time windows only, stale ones marked, nothing private', () => {
+  const { providers } = normalizeProviders(connections)
+  assert.deepEqual(providers.map((p) => p.name), ['main', 'old'])
+  assert.deepEqual(providers[0].windows.map((w) => [w.id, w.bucket, w.left]), [['7d', null, 76], ['30d', null, 50], ['7d', 'Fable', 100]])
+  assert.deepEqual([providers[1].windows, providers[1].staleAt], [[], '2027-01-01T19:42:20.133Z'])
+  assert.doesNotMatch(JSON.stringify(providers), /mail\.test|discoveredModels/)
+})
+
+test('provider quotas are cached, a refusal too, an outage is not', async () => {
+  let t = 0
+  let calls = 0
+  let answer = async () => text(connections)
+  const app = createOpfield(() => resolveConfig({ instances: [{ name: 'ops', url: 'https://ops.test' }], inference: 'ops' }), {
+    hub: () => ({ call: (...args) => (calls++, assert.deepEqual(args, ['ops', 'manage_inference_provider', { operation: 'list_connections' }]), answer()) }),
+    settings: () => undefined,
+    credentials: () => undefined,
+    now: () => t,
+  })
+  await Promise.all([app.readProviders(), app.readProviders()])
+  assert.equal((await app.readProviders()).providers.length, 2)
+  assert.equal(calls, 1)
+  t += 5 * 60000
+  answer = async () => { throw new Error('offline') }
+  assert.equal((await app.readProviders()).code, 'network')
+  answer = async () => ({ isError: true, content: [{ type: 'text', text: 'missing inference:providers:view' }] })
+  assert.equal((await app.readProviders()).code, 'denied')
+  assert.equal((await app.readProviders()).code, 'denied')
+  assert.equal(calls, 3)
+})
+
+test('ChatGPT account of DSH: waits for the first reading, survives a missing or broken plugin', async () => {
+  const limits = [
+    { name: 'Codex', usedPercent: 40, windowSeconds: 18000, resetAt: 1798800000000 },
+    { name: 'Codex', usedPercent: 100, windowSeconds: 604800, resetAt: 0 },
+    { name: 'Spark', usedPercent: 0, windowSeconds: 1209600, resetAt: 0 },
+  ]
+  let reads = 0
+  const codex = { snapshot: async () => (++reads < 3 ? { loggedIn: true, usageStatus: 'loading', usageLimits: [] } : { loggedIn: true, usageStatus: 'ready', usageLimits: limits, deviceCode: 'SECRET' }) }
+  const [row] = await readLocalAccounts(codex, { stepMs: 1 })
+  assert.equal(reads, 3)
+  assert.deepEqual(row.windows.map((w) => [w.id, w.bucket, w.left]), [['5h', null, 60], ['7d', null, 0], ['14d', 'Spark', 100]])
+  assert.deepEqual([row.windows[0].resetAt, row.windows[1].resetAt, row.error], [new Date(1798800000000).toISOString(), null, null])
+  assert.doesNotMatch(JSON.stringify(row), /SECRET/)
+  const [failed] = await readLocalAccounts({ snapshot: async () => ({ loggedIn: true, usageStatus: 'error', usageError: 'usageFailed', usageLimits: limits }) })
+  assert.deepEqual([failed.windows, failed.error], [[], 'usageFailed'])
+  assert.deepEqual(await readLocalAccounts(undefined), [])
+  assert.deepEqual(await readLocalAccounts({ snapshot: async () => ({ loggedIn: false }) }), [])
+  assert.deepEqual(await readLocalAccounts({ snapshot: async () => { throw new Error('x') } }), [])
 })
 
 test('picking an instance issues a token, points the route at it, syncs models, moves the default model', async () => {

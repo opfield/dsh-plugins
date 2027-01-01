@@ -5,7 +5,8 @@
  * of the MCP hub (service `mcpHub`): the hub owns the OAuth sign-in and the
  * MCP session, and this plugin uses that session for the rest:
  * - the budget pill reads `manage_inference_usage self` of the instance that
- *   serves inference (exactly one, or none);
+ *   serves inference (exactly one, or none), and its panel the provider quotas
+ *   from `manage_inference_provider list_connections` when the login may see them;
  * - picking that instance points the llm-pi-ai route at it, issues an
  *   inference token through `manage_inference_token create` when the route
  *   has no key yet, and syncs the model list (model-sync.js).
@@ -44,6 +45,7 @@ export const inject = ['webServer', 'connection']
 /** Settings namespace of this plugin's own entry. */
 export const ENTRY_ID = 'opfield-usage'
 export const ROUTE_PATH = '/opfield-usage/self'
+export const PROVIDERS_PATH = '/opfield-usage/providers'
 export const STATUS_PATH = '/opfield-usage/status'
 export const ACTION_PATH = '/opfield-usage/action'
 /** How this plugin appears on the MCP hub page. */
@@ -52,6 +54,10 @@ export const HUB_OWNER = {
   title: 'Opfield',
   description: 'Opfield instances. Add, change or remove them in Plugins → Opfield.',
 }
+/** Opfield itself re-reads provider quotas about every 5 minutes, and the answer is large. */
+const PROVIDERS_CACHE_MS = 5 * 60000
+/** Service of the separate dsh-openai-codex-auth plugin: ChatGPT sign-in inside DSH. */
+const CODEX_SERVICE = 'openai-codex-auth'
 const DEFAULT_MODEL_ENTRY = 'agent-default-model'
 
 /**
@@ -273,6 +279,88 @@ export function normalizeUsage(doc) {
   }
 }
 
+/**
+ * Quota windows of the provider subscriptions, out of Opfield's connection
+ * list. Only the listed fields reach the browser: the source also carries
+ * account e-mails and every discovered model. Connections without time windows
+ * (pay-as-you-go APIs) are dropped; outdated readings become `staleAt`.
+ */
+export function normalizeProviders(list) {
+  const providers = []
+  for (const c of list) {
+    if (!isPlainObject(c) || c.enabled === false) continue
+    const quota = (Array.isArray(c.quota) ? c.quota : []).filter(
+      (q) => WINDOW_ORDER.includes(q?.dimension) && q.remainingFraction != null && Number.isFinite(Number(q.remainingFraction)),
+    )
+    if (quota.length === 0) continue
+    const windows = quota
+      .filter((q) => q.stale !== true)
+      .map((q) => ({
+        id: q.dimension,
+        // Set when the window covers one model family only.
+        bucket: q.modelBucket ? String(q.metadata?.label ?? q.modelBucket) : null,
+        left: pct(Number(q.remainingFraction) * 100),
+        resetAt: typeof q.resetAt === 'string' ? q.resetAt : null,
+      }))
+      .sort((a, b) => Number(a.bucket !== null) - Number(b.bucket !== null) || WINDOW_ORDER.indexOf(a.id) - WINDOW_ORDER.indexOf(b.id))
+    providers.push({
+      id: String(c.id),
+      provider: String(c.providerId),
+      name: String(c.name),
+      // Opfield stops routing to the connection once any window is down to this.
+      minLeft: pct(c.minimumRemainingPercent) ?? 0,
+      windows,
+      staleAt: windows.length === 0 ? (quota.map((q) => q.fetchedAt).filter((v) => typeof v === 'string').sort().at(-1) ?? null) : null,
+    })
+  }
+  return { ok: true, providers }
+}
+
+const WINDOW_BY_SECONDS = { 18000: '5h', 604800: '7d', 2592000: '30d' }
+
+/** The Codex plugin's own (already sanitized) snapshot in the shape of `normalizeProviders` rows. */
+export function normalizeCodex(snapshot) {
+  if (snapshot?.loggedIn !== true) return []
+  const failed = snapshot.usageStatus === 'error'
+  const limits = !failed && Array.isArray(snapshot.usageLimits) ? snapshot.usageLimits : []
+  return [
+    {
+      id: 'dsh:openai-codex',
+      provider: 'openai',
+      name: 'ChatGPT',
+      minLeft: null,
+      windows: limits.map((l) => ({
+        id: WINDOW_BY_SECONDS[l.windowSeconds] ?? (l.windowSeconds >= 86400 ? `${Math.round(l.windowSeconds / 86400)}d` : `${Math.round(l.windowSeconds / 3600)}h`),
+        bucket: l.name === 'Codex' ? null : String(l.name),
+        left: pct(100 - l.usedPercent) ?? 0,
+        resetAt: l.resetAt > 0 ? new Date(l.resetAt).toISOString() : null,
+      })),
+      staleAt: null,
+      error: failed ? String(snapshot.usageError || 'error') : limits.length === 0 ? 'no limits reported' : null,
+    },
+  ]
+}
+
+/**
+ * Accounts signed in to DSH itself, past Opfield. The Codex plugin answers at
+ * once and loads the figures in the background, so the first read waits for them.
+ */
+export async function readLocalAccounts(codex, { timeoutMs = 12000, stepMs = 250 } = {}) {
+  if (typeof codex?.snapshot !== 'function') return []
+  try {
+    const deadline = Date.now() + timeoutMs
+    let snapshot = await codex.snapshot()
+    while (snapshot?.loggedIn === true && ['idle', 'loading'].includes(snapshot.usageStatus) && !snapshot.usageLimits?.length && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, stepMs))
+      snapshot = await codex.snapshot()
+    }
+    return normalizeCodex(snapshot)
+  } catch {
+    // Another plugin's trouble must not take the Opfield figures down.
+    return []
+  }
+}
+
 function sendJson(res, status, body) {
   res.statusCode = status
   res.setHeader('content-type', 'application/json; charset=utf-8')
@@ -349,6 +437,7 @@ export function createOpfield(readConfig, deps) {
   }
   let usageCache = null
   let usageInflight = null
+  let providersCache = null
   let ensuring = null
   let ensureAgain = false
 
@@ -400,6 +489,26 @@ export function createOpfield(readConfig, deps) {
       })
     usageInflight = { identity, promise }
     return promise
+  }
+
+  /** Provider quotas of the inference instance; a login without the permission gets code `denied`. */
+  function readProviders() {
+    const cfg = readConfig()
+    const source = sourceOf(cfg)
+    if (source === undefined) return Promise.resolve(failure('no-source', 'No Opfield instance serves inference'))
+    const identity = `${source.name}|${source.url}`
+    if (providersCache !== null && providersCache.identity === identity && now() - providersCache.at < PROVIDERS_CACHE_MS) return providersCache.promise
+    const entry = { at: now(), identity }
+    entry.promise = withTimeout(call(source.name, 'manage_inference_provider', { operation: 'list_connections' }), cfg.advanced.timeoutMs, source.name)
+      .then((list) => (Array.isArray(list) ? normalizeProviders(list) : failure('bad-response', `${source.name} answered with something that is not a connection list`)))
+      .catch((error) => failure(error?.code ?? 'network', String(error?.message ?? error)))
+      .then((value) => {
+        // A refusal is as stable as an answer; anything else is retried on the next open.
+        if (!value.ok && value.code !== 'denied' && providersCache === entry) providersCache = null
+        return value
+      })
+    providersCache = entry
+    return entry.promise
   }
 
   const formOf = (ns) => deps.settings()?.describe().find((row) => row.ns === ns)
@@ -637,7 +746,10 @@ export function createOpfield(readConfig, deps) {
       case 'refresh': {
         if (hub === undefined) throw coded('no-hub', 'The MCP hub plugin is not installed or not enabled')
         const result = await hub.action(instance, what)
-        if (what === 'signout' && instance === readConfig().inference) usageCache = null
+        if (what === 'signout' && instance === readConfig().inference) {
+          usageCache = null
+          providersCache = null
+        }
         return result
       }
       case 'sync':
@@ -650,7 +762,7 @@ export function createOpfield(readConfig, deps) {
     }
   }
 
-  return { state, call, readUsage, ensureInference, runSync, releaseRemoved, hubServers, status, action }
+  return { state, call, readUsage, readProviders, ensureInference, runSync, releaseRemoved, hubServers, status, action }
 }
 
 export function apply(ctx, config) {
@@ -701,6 +813,18 @@ export function apply(ctx, config) {
         }),
       }),
     `opfield: ${ROUTE_PATH}`,
+  )
+  ctx.effect(
+    () =>
+      ctx.webServer.register({
+        kind: 'exact',
+        path: PROVIDERS_PATH,
+        handler: guarded(ctx, ['GET'], async (_req, res) => {
+          const [value, local] = await Promise.all([opfield.readProviders(), readLocalAccounts(ctx.get(CODEX_SERVICE))])
+          sendJson(res, 200, { ...value, local })
+        }),
+      }),
+    `opfield: ${PROVIDERS_PATH}`,
   )
   ctx.effect(
     () =>
